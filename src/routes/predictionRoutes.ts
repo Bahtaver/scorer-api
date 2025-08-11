@@ -1,9 +1,10 @@
 import express from 'express';
-import { UserPrediction } from '../models/UserPrediction';
-import { SystemSettings } from '../models/SystemSettings';
-import { Match } from '../models/Match';
-import { authenticateToken, requireRole, requireUserOrAdmin } from '../middleware/authMiddleware';
+import { authenticateToken, requireUserOrAdmin } from '../middleware/authMiddleware';
 import { ResponseUtil } from '../utils/response';
+import { UserPrediction } from '../models/UserPrediction';
+import { Match } from '../models/Match';
+import { Fixture } from '../models/Fixture';
+import { SystemSettings } from '../models/SystemSettings';
 
 const router = express.Router();
 
@@ -131,8 +132,8 @@ router.post('/', authenticateToken, requireUserOrAdmin, async (req, res) => {
     }
 
     // Kullanıcının bu maç için zaten tahmini var mı kontrol et
-    console.log(`Mevcut tahmin kontrol ediliyor... userId: ${userId}, matchId: ${match._id}`);
-    const existingPrediction = await UserPrediction.canUserPredict(userId, match._id.toString());
+    console.log(`Mevcut tahmin kontrol ediliyor... userId: ${userId}, matchId: ${(match as any)._id}`);
+    const existingPrediction = await UserPrediction.canUserPredict(userId, (match as any)._id.toString());
     console.log(`Mevcut tahmin sonucu:`, existingPrediction ? 'Var' : 'Yok');
     
     if (existingPrediction) {
@@ -146,8 +147,8 @@ router.post('/', authenticateToken, requireUserOrAdmin, async (req, res) => {
     console.log(`Tahmin oluşturuluyor...`);
     const prediction = new UserPrediction({
       userId,
-      matchId: match._id.toString(), // Match tablosundaki _id kullan
-      fixtureId: match.fixtureId, // Eğer varsa
+      matchId: (match as any)._id.toString(), // Match tablosundaki _id kullan
+      fixtureId: (match as any).fixtureId, // Eğer varsa
       homeScore,
       awayScore,
       predictedResult,
@@ -155,7 +156,7 @@ router.post('/', authenticateToken, requireUserOrAdmin, async (req, res) => {
       changeCount: 0,
       predictedAt: new Date()
     });
-
+    
     console.log(`Tahmin objesi:`, {
       userId: prediction.userId,
       matchId: prediction.matchId,
@@ -180,7 +181,7 @@ router.post('/', authenticateToken, requireUserOrAdmin, async (req, res) => {
       }
     }, 201);
 
-  } catch (error) {
+  } catch (error: any) {
     console.error('Tahmin oluşturma hatası:', error);
     
     // Daha detaylı hata mesajları
@@ -237,7 +238,7 @@ router.post('/', authenticateToken, requireUserOrAdmin, async (req, res) => {
  *       401:
  *         description: Yetkilendirme hatası
  *       403:
- *         description: Tahmin güncellenemez (kural ihlali)
+ *         description: Güncelleme yapılamaz
  *       404:
  *         description: Tahmin bulunamadı
  *       500:
@@ -265,17 +266,17 @@ router.put('/:predictionId', authenticateToken, requireUserOrAdmin, async (req, 
       return ResponseUtil.notFound(res, 'Tahmin bulunamadı');
     }
 
-    // Kullanıcı kendi tahminini mi güncelliyor?
-    if (prediction.userId !== userId && userRole !== 'admin') {
+    // Kullanıcı kendi tahminini mi güncelliyor kontrol et
+    if (userRole !== 'admin' && prediction.userId.toString() !== userId) {
       return ResponseUtil.forbidden(res, 'Sadece kendi tahmininizi güncelleyebilirsiniz');
     }
 
-    // Maçı kontrol et - önce _id ile, sonra tffId ile dene
-    let match = await Match.findById(prediction.matchId);
+    // Maçı kontrol et - önce tffId ile, sonra _id ile dene
+    let match = await Match.findOne({ tffId: prediction.matchId, isDeleted: false });
     
-    // Eğer _id ile bulunamazsa, tffId ile dene
-    if (!match && prediction.matchId.match(/^[0-9a-fA-F]{24}$/) === false) {
-      match = await Match.findOne({ tffId: prediction.matchId, isDeleted: false });
+    // Eğer tffId ile bulunamazsa, _id ile dene
+    if (!match && prediction.matchId.match(/^[0-9a-fA-F]{24}$/)) {
+      match = await Match.findById(prediction.matchId);
     }
     
     if (!match || match.isDeleted) {
@@ -296,88 +297,38 @@ router.put('/:predictionId', authenticateToken, requireUserOrAdmin, async (req, 
       const matchTimeParts = match.matchTime.split(':');
       matchStartTime.setHours(parseInt(matchTimeParts[0]) || 0, parseInt(matchTimeParts[1]) || 0);
 
-      if (now >= matchStartTime && !systemSettings.predictionChangeRules.allowChangesAfterMatchStart) {
-        return ResponseUtil.forbidden(res, 'Maç başladıktan sonra tahmin değiştirilemez');
+      if (now >= matchStartTime && !systemSettings.predictionTimeRules.allowPredictionsAfterMatchStart) {
+        return ResponseUtil.forbidden(res, 'Maç başladıktan sonra tahmin güncellenemez');
       }
 
-      // Sınırsız değişiklik var mı?
-      if (!systemSettings.predictionChangeRules.allowUnlimitedChanges) {
-        // Bir kez değiştirilmiş mi?
-        if (prediction.changeCount >= 1) {
-          return ResponseUtil.forbidden(res, 'Tahmin sadece bir kez değiştirilebilir');
-        }
+      // Değişim sayısı kontrolü
+      if (prediction.changeCount >= 1) { // Basit değişim kontrolü
+        return ResponseUtil.forbidden(res, 'Maksimum değişim sayısına ulaştınız');
       }
     }
 
+    // Tahmin sonucunu hesapla
+    const predictedResult = homeScore > awayScore ? 'H' : homeScore < awayScore ? 'A' : 'D';
+
     // Tahmini güncelle
-    await (prediction as any).updatePrediction(homeScore, awayScore);
+    prediction.homeScore = homeScore;
+    prediction.awayScore = awayScore;
+    prediction.predictedResult = predictedResult;
+    prediction.changeCount += 1;
+    prediction.updatedAt = new Date();
+
+    await prediction.save();
 
     return ResponseUtil.success(res, 'Tahmin başarıyla güncellendi', { prediction });
 
-  } catch (error) {
+  } catch (error: any) {
     console.error('Tahmin güncelleme hatası:', error);
-    return ResponseUtil.error(res, 'Sunucu hatası', 500);
-  }
-});
-
-/**
- * @swagger
- * /api/v1/predictions/user/{userId}:
- *   get:
- *     summary: Kullanıcının tahminlerini getir
- *     tags: [User Predictions]
- *     security:
- *       - bearerAuth: []
- *     parameters:
- *       - in: path
- *         name: userId
- *         required: true
- *         schema:
- *           type: string
- *         description: Kullanıcı ID'si
- *       - in: query
- *         name: status
- *         schema:
- *           type: string
- *           enum: [active, changed, cancelled]
- *         description: Tahmin durumu filtresi
- *       - in: query
- *         name: limit
- *         schema:
- *           type: integer
- *           default: 100
- *         description: Sayfa başına tahmin sayısı
- *     responses:
- *       200:
- *         description: Kullanıcı tahminleri başarıyla getirildi
- *       401:
- *         description: Yetkilendirme hatası
- *       500:
- *         description: Sunucu hatası
- */
-router.get('/user/:userId', authenticateToken, async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const { status, limit = 100 } = req.query;
-    const currentUserId = (req as any).user.userId;
-    const userRole = (req as any).user.role;
-
-    // Kullanıcı kendi tahminlerini mi görüntülüyor?
-    if (userId !== currentUserId && userRole !== 'admin') {
-      return ResponseUtil.forbidden(res, 'Sadece kendi tahminlerinizi görüntüleyebilirsiniz');
+    
+    if (error.name === 'ValidationError') {
+      return ResponseUtil.badRequest(res, `Veri doğrulama hatası: ${error.message}`);
     }
-
-    const options: any = {};
-    if (status) options.status = status;
-    if (limit) options.limit = parseInt(limit as string);
-
-    const predictions = await UserPrediction.findByUser(userId, options);
-
-    return ResponseUtil.success(res, 'Kullanıcı tahminleri başarıyla getirildi', { predictions });
-
-  } catch (error) {
-    console.error('Kullanıcı tahminleri hatası:', error);
-    return ResponseUtil.error(res, 'Sunucu hatası', 500);
+    
+    return ResponseUtil.error(res, `Sunucu hatası: ${error.message}`, 500);
   }
 });
 
@@ -385,10 +336,8 @@ router.get('/user/:userId', authenticateToken, async (req, res) => {
  * @swagger
  * /api/v1/predictions/match/{matchId}:
  *   get:
- *     summary: Maç için yapılan tahminleri getir
+ *     summary: Maç için tüm tahminleri getir
  *     tags: [User Predictions]
- *     security:
- *       - bearerAuth: []
  *     parameters:
  *       - in: path
  *         name: matchId
@@ -396,40 +345,22 @@ router.get('/user/:userId', authenticateToken, async (req, res) => {
  *         schema:
  *           type: string
  *         description: Maç ID'si
- *       - in: query
- *         name: status
- *         schema:
- *           type: string
- *           enum: [active, changed, cancelled]
- *         description: Tahmin durumu filtresi
- *       - in: query
- *         name: limit
- *         schema:
- *           type: integer
- *           default: 1000
- *         description: Sayfa başına tahmin sayısı
  *     responses:
  *       200:
  *         description: Maç tahminleri başarıyla getirildi
- *       401:
- *         description: Yetkilendirme hatası
+ *       404:
+ *         description: Maç bulunamadı
  *       500:
  *         description: Sunucu hatası
  */
-router.get('/match/:matchId', authenticateToken, async (req, res) => {
+router.get('/match/:matchId', async (req, res) => {
   try {
     const { matchId } = req.params;
-    const { status, limit = 1000 } = req.query;
-
-    const options: any = {};
-    if (status) options.status = status;
-    if (limit) options.limit = parseInt(limit as string);
-
-    const predictions = await UserPrediction.findByMatch(matchId, options);
-
+    
+    const predictions = await UserPrediction.findByMatch(matchId);
+    
     return ResponseUtil.success(res, 'Maç tahminleri başarıyla getirildi', { predictions });
-
-  } catch (error) {
+  } catch (error: any) {
     console.error('Maç tahminleri hatası:', error);
     return ResponseUtil.error(res, 'Sunucu hatası', 500);
   }
@@ -439,26 +370,13 @@ router.get('/match/:matchId', authenticateToken, async (req, res) => {
  * @swagger
  * /api/v1/predictions/my:
  *   get:
- *     summary: Mevcut kullanıcının tahminlerini getir
+ *     summary: Kullanıcının kendi tahminlerini getir
  *     tags: [User Predictions]
  *     security:
  *       - bearerAuth: []
- *     parameters:
- *       - in: query
- *         name: status
- *         schema:
- *           type: string
- *           enum: [active, changed, cancelled]
- *         description: Tahmin durumu filtresi
- *       - in: query
- *         name: limit
- *         schema:
- *           type: integer
- *           default: 100
- *         description: Sayfa başına tahmin sayısı
  *     responses:
  *       200:
- *         description: Kullanıcı tahminleri başarıyla getirildi
+ *         description: Tahminleriniz başarıyla getirildi
  *       401:
  *         description: Yetkilendirme hatası
  *       500:
@@ -467,17 +385,11 @@ router.get('/match/:matchId', authenticateToken, async (req, res) => {
 router.get('/my', authenticateToken, async (req, res) => {
   try {
     const userId = (req as any).user.userId;
-    const { status, limit = 100 } = req.query;
-
-    const options: any = {};
-    if (status) options.status = status;
-    if (limit) options.limit = parseInt(limit as string);
-
-    const predictions = await UserPrediction.findByUser(userId, options);
-
+    
+    const predictions = await UserPrediction.findByUser(userId);
+    
     return ResponseUtil.success(res, 'Tahminleriniz başarıyla getirildi', { predictions });
-
-  } catch (error) {
+  } catch (error: any) {
     console.error('Kullanıcı tahminleri hatası:', error);
     return ResponseUtil.error(res, 'Sunucu hatası', 500);
   }

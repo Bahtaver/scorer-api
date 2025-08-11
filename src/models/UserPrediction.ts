@@ -139,7 +139,7 @@ userPredictionSchema.statics.canUserPredict = function(userId: string, matchId: 
   let prediction = this.findOne({ userId, matchId, isDeleted: false });
   
   // Eğer bulunamazsa ve matchId tffId formatındaysa, fixtureId ile de ara
-  if (!prediction && matchId.match(/^[0-9a-fA-F]{24}$/) === false) {
+  if (!prediction && !matchId.match(/^[0-9a-fA-F]{24}$/)) {
     prediction = this.findOne({ userId, fixtureId: matchId, isDeleted: false });
   }
   
